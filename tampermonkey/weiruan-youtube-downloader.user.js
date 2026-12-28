@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         威软YouTube视频下载工具
 // @namespace    https://github.com/weiruankeji2025/weiruan-youtube-Download
-// @version      1.1.0
+// @version      1.2.0
 // @description  高清YouTube视频下载工具 - 支持自由选择分辨率和字幕下载
 // @author       威软科技 (WeiRuan Tech)
 // @match        *://www.youtube.com/*
@@ -24,11 +24,18 @@
 
   /* ───────── Constants ───────── */
   const BRAND = '威软YouTube视频下载工具';
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const LOG_PREFIX = '[威软下载工具]';
+  const DEBUG = false; // 调试日志开关
 
-  function log(...args) { console.log(LOG_PREFIX, ...args); }
+  function log(...args) { if (DEBUG) console.log(LOG_PREFIX, ...args); }
   function logErr(...args) { console.error(LOG_PREFIX, ...args); }
+
+  /* ───────── Utility ───────── */
+  // HTML 转义，防止视频/字幕元数据中的特殊字符破坏面板 DOM
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+  }
 
   /* ───────── CSS Injection ───────── */
   GM_addStyle(`
@@ -411,10 +418,18 @@
   function getVideoId() {
     try {
       const url = new URL(window.location.href);
-      return url.searchParams.get('v');
+      if (url.searchParams.has('v')) return url.searchParams.get('v');
+      // 支持 /shorts/<id>、/live/<id>、/embed/<id>、/v/<id> 形式
+      const m = url.pathname.match(/^\/(?:shorts|live|embed|v)\/([\w-]{6,})/);
+      return m ? m[1] : null;
     } catch (e) {
       return null;
     }
+  }
+
+  // 安全拼接 URL 参数（baseUrl 可能已带查询串）
+  function appendUrlParam(url, kv) {
+    return url + (url.includes('?') ? '&' : '?') + kv;
   }
 
   function formatFileSize(bytes) {
@@ -517,6 +532,17 @@
     return null;
   }
 
+  function getClientVersion() {
+    // 优先取页面当前的 InnerTube 版本号，避免硬编码过期版本被接口拒绝
+    try {
+      if (window.ytcfg && typeof window.ytcfg.get === 'function') {
+        const v = window.ytcfg.get('INNERTUBE_CLIENT_VERSION');
+        if (v) return v;
+      }
+    } catch (e) { /* ignore */ }
+    return '2.20250101.00.00';
+  }
+
   async function fetchPlayerData(videoId) {
     // Try extracting from page first
     let playerResponse = getPlayerResponse();
@@ -526,14 +552,14 @@
 
     log('页面解析失败，使用 InnerTube API 获取数据...');
 
-    // Fallback: fetch via innertube API
-    const apiUrl = 'https://www.youtube.com/youtubei/v1/player';
+    // Fallback: fetch via innertube API（prettyPrint=false 减小响应体积）
+    const apiUrl = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
     const body = {
       videoId: videoId,
       context: {
         client: {
           clientName: 'WEB',
-          clientVersion: '2.20250101.00.00',
+          clientVersion: getClientVersion(),
           hl: navigator.language || 'zh-CN',
         }
       }
@@ -627,9 +653,29 @@
     return captions;
   }
 
+  /* ───────── Download Engine ───────── */
+  // 直链位于 *.googlevideo.com，与页面跨域，a[download] 属性会被浏览器忽略（点击只会在线播放）。
+  // 必须走 GM_download 走浏览器下载通道；失败时降级为新标签页打开。
+  function startDownload(url, filename) {
+    if (typeof GM_download === 'function') {
+      GM_download({
+        url: url,
+        name: filename,
+        onload: () => showToast('✅ 已开始下载：' + filename),
+        onerror: (e) => {
+          logErr('GM_download 失败，降级为新标签页打开', e);
+          showToast('⚠️ 浏览器拒绝下载，已在新标签页打开直链');
+          window.open(url, '_blank');
+        }
+      });
+    } else {
+      window.open(url, '_blank');
+    }
+  }
+
   /* ───────── Subtitle Download ───────── */
   function downloadSubtitle(caption, fmt, videoTitle) {
-    const url = caption.baseUrl + (fmt === 'srt' ? '&fmt=srv3' : '&fmt=vtt');
+    const url = appendUrlParam(caption.baseUrl, fmt === 'srt' ? 'fmt=srv3' : 'fmt=vtt');
     const filename = sanitizeFilename(videoTitle) + '.' + caption.lang + '.' + fmt;
 
     GM_xmlhttpRequest({
@@ -647,7 +693,8 @@
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(a.href);
+        // 延迟回收 Blob URL，同步回收可能导致部分浏览器的下载被取消
+        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
         showToast('字幕下载完成: ' + caption.name);
       },
       onerror: () => showToast('字幕下载失败')
@@ -822,44 +869,55 @@
 
     const { formats, captions, title } = cachedData;
 
+    // 预生成安全文件名（含正确扩展名：webm 音轨用 .webm，其余音频 .m4a）
+    const safeTitle = sanitizeFilename(title);
+    const makeFilename = (f, label) => {
+      const ext = f.container === 'webm' ? 'webm' : (f.type === 'audio' ? 'm4a' : 'mp4');
+      return encodeURIComponent(`${safeTitle}_${sanitizeFilename(label)}.${ext}`);
+    };
+
     if (currentTab === 'video') {
       const videoFormats = formats.filter(f => f.type === 'video');
       if (videoFormats.length === 0) {
         container.innerHTML = '<div class="wr-empty">未找到可用的视频格式</div>';
         return;
       }
-      container.innerHTML = videoFormats.map(f => `
+      container.innerHTML = videoFormats.map(f => {
+        const qLabel = f.quality || (f.height ? f.height + 'p' : '未知');
+        return `
         <div class="wr-format-item">
           <div class="wr-format-info">
             <div class="wr-format-quality">
-              ${f.quality || f.height + 'p'}${f.combined ? '<span class="wr-badge wr-badge-hd">A+V</span>' : ''}${getQualityBadge(f.height)}
+              ${escapeHtml(qLabel)}${f.combined ? '<span class="wr-badge wr-badge-hd">A+V</span>' : ''}${getQualityBadge(f.height)}
             </div>
             <div class="wr-format-detail">
-              ${f.container.toUpperCase()} · ${f.codec.split('.')[0]} · ${f.fps}fps · ${formatFileSize(f.contentLength)}${f.combined ? '' : ' · 仅视频'}
+              ${escapeHtml(f.container.toUpperCase())} · ${escapeHtml(f.codec.split('.')[0])} · ${f.fps}fps · ${formatFileSize(f.contentLength)}${f.combined ? '' : ' · 仅视频'}
             </div>
           </div>
-          <button class="wr-dl-btn" data-url="${encodeURIComponent(f.url)}" data-type="video" data-quality="${f.quality}">下载</button>
-        </div>
-      `).join('');
+          <button class="wr-dl-btn" data-url="${encodeURIComponent(f.url)}" data-fname="${makeFilename(f, qLabel)}">下载</button>
+        </div>`;
+      }).join('');
     } else if (currentTab === 'audio') {
       const audioFormats = formats.filter(f => f.type === 'audio');
       if (audioFormats.length === 0) {
         container.innerHTML = '<div class="wr-empty">未找到可用的音频格式</div>';
         return;
       }
-      container.innerHTML = audioFormats.map(f => `
+      container.innerHTML = audioFormats.map(f => {
+        const kbps = Math.round(f.bitrate / 1000) + 'kbps';
+        return `
         <div class="wr-format-item">
           <div class="wr-format-info">
             <div class="wr-format-quality">
-              ${Math.round(f.bitrate / 1000)}kbps<span class="wr-badge wr-badge-audio">Audio</span>
+              ${kbps}<span class="wr-badge wr-badge-audio">Audio</span>
             </div>
             <div class="wr-format-detail">
-              ${f.container.toUpperCase()} · ${f.codec.split('.')[0]} · ${formatFileSize(f.contentLength)}
+              ${escapeHtml(f.container.toUpperCase())} · ${escapeHtml(f.codec.split('.')[0])} · ${formatFileSize(f.contentLength)}
             </div>
           </div>
-          <button class="wr-dl-btn" data-url="${encodeURIComponent(f.url)}" data-type="audio" data-quality="${Math.round(f.bitrate / 1000)}kbps">下载</button>
-        </div>
-      `).join('');
+          <button class="wr-dl-btn" data-url="${encodeURIComponent(f.url)}" data-fname="${makeFilename(f, kbps)}">下载</button>
+        </div>`;
+      }).join('');
     } else if (currentTab === 'subtitle') {
       if (captions.length === 0) {
         container.innerHTML = '<div class="wr-empty">该视频没有可用的字幕</div>';
@@ -868,8 +926,8 @@
       container.innerHTML = captions.map((c, i) => `
         <div class="wr-sub-item">
           <div>
-            <div class="wr-sub-lang">${c.name}</div>
-            <div class="wr-sub-type">${c.isAuto ? '自动生成' : '人工字幕'} · ${c.lang}</div>
+            <div class="wr-sub-lang">${escapeHtml(c.name)}</div>
+            <div class="wr-sub-type">${c.isAuto ? '自动生成' : '人工字幕'} · ${escapeHtml(c.lang)}</div>
           </div>
           <div class="wr-sub-actions">
             <button class="wr-sub-btn" data-sub-idx="${i}" data-fmt="srt">SRT</button>
@@ -884,16 +942,7 @@
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         e.preventDefault();
-        const url = decodeURIComponent(btn.dataset.url);
-        const quality = btn.dataset.quality;
-        showToast('正在开始下载 ' + quality + ' ...');
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = sanitizeFilename(title) + '_' + quality + '.' + (btn.dataset.type === 'audio' ? 'm4a' : 'mp4');
-        a.style.display = 'none';
-        document.body.appendChild(a);
-        a.click();
-        setTimeout(() => a.remove(), 100);
+        startDownload(decodeURIComponent(btn.dataset.url), decodeURIComponent(btn.dataset.fname));
       });
     });
 
@@ -990,12 +1039,16 @@
     buildUI();
     lastUrl = location.href;
 
-    // Listen for YouTube SPA navigation events
+    // Listen for YouTube SPA navigation events（window 上监听一次即可，避免重复触发 onNavigate）
     window.addEventListener('yt-navigate-finish', onNavigate);
     window.addEventListener('yt-navigate-start', () => {
       cachedData = null;
     });
-    document.addEventListener('yt-navigate-finish', onNavigate);
+
+    // Esc 关闭面板
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && panelVisible) togglePanel(false);
+    });
 
     // Fallback: also poll for URL changes (handles edge cases)
     setInterval(() => {
